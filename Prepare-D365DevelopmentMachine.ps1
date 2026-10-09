@@ -139,7 +139,7 @@ function Invoke-VSInstallExtension {
     
         Write-Host "Attempting to download $($PackageName)..."
         $anchor = $HTML.Links |
-        Where-Object { $_.class -eq 'install-button-container' } |
+        Where-Object { $_.class -eq "install-button-container install-btn" } |
         Select-Object -ExpandProperty href
 
         if (-Not $anchor) {
@@ -171,18 +171,12 @@ function Invoke-VSInstallExtension {
 
 Get-Process devenv -ErrorAction Ignore | Stop-Process -ErrorAction Ignore
 
-Invoke-VSInstallExtension -Version 2019 -PackageName 'AlexPendleton.LocateinTFS2017'
-Invoke-VSInstallExtension -Version 2022 -PackageName 'Zhenkas.LocateInTFS'
-Invoke-VSInstallExtension -Version 2019 -PackageName 'cpmcgrath.Codealignment-2019'
 Invoke-VSInstallExtension -Version 2022 -PackageName 'cpmcgrath.Codealignment'
-Invoke-VSInstallExtension -Version 2019 -PackageName 'EWoodruff.VisualStudioSpellCheckerVS2017andLater'
 Invoke-VSInstallExtension -Version 2022 -PackageName 'EWoodruff.VisualStudioSpellCheckerVS2022andLater'
-Invoke-VSInstallExtension -Version 2019 -PackageName 'MadsKristensen.OpeninVisualStudioCode'
 Invoke-VSInstallExtension -Version 2022 -PackageName 'MadsKristensen.OpeninVisualStudioCode'
-Invoke-VSInstallExtension -Version 2019 -PackageName 'MadsKristensen.TrailingWhitespaceVisualizer'
 Invoke-VSInstallExtension -Version 2022 -PackageName 'MadsKristensen.TrailingWhitespace64'
-Invoke-VSInstallExtension -Version 2019 -PackageName 'ViktarKarpach.DebugAttachManager'
 Invoke-VSInstallExtension -Version 2022 -PackageName 'ViktarKarpach.DebugAttachManager2022'
+Invoke-VSInstallExtension -Version 2022 -PackageName 'Zhenkas.LocateInTFS'
 
 Write-Host "Installing TrudUtils"
 
@@ -333,7 +327,6 @@ $vsCodeExtensions = @(
     ,"DotJoshJohnson.xml"
     ,"IBM.output-colorizer"
     ,"mechatroner.rainbow-csv"
-    ,"ms-mssql.mssql"
     ,"ms-vscode.PowerShell"
     ,"piotrgredowski.poor-mans-t-sql-formatter-pg"
     ,"streetsidesoftware.code-spell-checker"
