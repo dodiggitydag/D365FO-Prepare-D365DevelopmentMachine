@@ -1,4 +1,4 @@
-﻿<# Prepare-D365DevelopmentMachine
+<# Prepare-D365DevelopmentMachine
  #
  # Preparation:
  # So that the installations do not step on each other: First run windows updates, also
@@ -15,23 +15,58 @@
  #  Download useful SQL and PowerShell scripts, using Git?
  #>
 
-#region Install additional apps using Chocolatey
+# Original Script by @batetech shared with permission.
+# This script makes the changes described in https://learn.microsoft.com/en-us/troubleshoot/windows-client/installing-updates-features-roles/troubleshoot-windows-update-error-0x80072efe-with-cipher-suite-configuration
+# This will also fix issues where PowerShell modules can no longer be installed.
+# See also https://github.com/d365collaborative/d365fo.tools/issues/874
+# gist at https://gist.github.com/FH-Inway/193a2819c2682e203496ae7d44baecdb
 
-#update visual studio
-Start-Process -Wait `
-    -FilePath "C:\Program Files (x86)\Microsoft Visual Studio\Installer\vs_installer.exe" `
-    -ArgumentList 'update --passive --norestart --installpath "C:\Program Files (x86)\Microsoft Visual Studio\2017\Professional"'
+# Requires -RunAsAdministrator
+$currentPath = Get-Location
+$ErrorActionPreference = 'Stop';
+$regPath = 'HKLM:\SOFTWARE\Policies\Microsoft\Cryptography\Configuration\SSL\00010002';
+$ciphers = Get-ItemPropertyValue "$regPath" -Name 'Functions';
+Write-host "Values before: $ciphers";
+$cipherList = $ciphers.Split(',');
+$updateReg = $false;
+if ($cipherList -inotcontains 'TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384') {
+    Write-Host "Adding TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384";
+    $ciphers += ',TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384';
+    $updateReg = $true;
+}
+if ($cipherList -inotcontains 'TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA256') {
+    Write-Host "Adding TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA256";
+    $ciphers += ',TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA256';
+    $updateReg = $true;
+}
+if ($updateReg) {
+    Set-ItemProperty "$regPath" -Name 'Functions' -Value "$ciphers";
+    $ciphers = Get-ItemPropertyValue "$regPath" -Name 'Functions';
+    write-host "Values after: $ciphers";
+    Restart-Computer -Force;
+}
+else {
+    Write-Host 'No updates needed, the required ciphers already exist.';
+}
 
+#region Update visual studio
+Stop-Process -Name devenv -ErrorAction Ignore
+dotnet nuget add source "https://api.nuget.org/v3/index.json" --name "nuget.org"
+dotnet tool update -g dotnet-vs
+$env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User") 
+vs update --all
+#endregion
 
-#install TrudAX
-$repo = "TrudAX/TRUDUtilsD365"
+#region install VS Addins
+#region install TrudAX VS Addin
+$repo = "TrudAX/TRUDUtilsD365" # VS 2022
 $releases = "https://api.github.com/repos/$repo/releases"
 $path = "C:\Temp\Addin"
 
 If (!(test-path $path)) {
     New-Item -ItemType Directory -Force -Path $path
 }
-cd $path
+Set-Location $path
 
 Write-Host Determining latest release
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -46,11 +81,193 @@ foreach ($file in $files) {
     Invoke-WebRequest $download -Out $file
     Unblock-File $file
 }
-Start-Process "InstallToVS.exe" -Verb runAs
+# Accessing the Documents folder using environment variables
+$documentsFolder = Join-Path $env:USERPROFILE 'Documents'
+
+$xmlFilePath = "$documentsFolder\Visual Studio Dynamics 365\DynamicsDevConfig.xml"
+$valueToCheck = "C:\Temp\Addin"
+
+# Load the XML file
+[xml]$xml = Get-Content -Path $xmlFilePath
+
+# Check if the value exists
+if (-not ($xml.DynamicsDevConfig.AddInPaths.string -contains $valueToCheck)) {
+    # Value doesn't exist, add it
+    $newElement = $xml.CreateElement("d2p1", "string", "http://schemas.microsoft.com/2003/10/Serialization/Arrays")
+    $newElement.InnerText = $valueToCheck
+    $xml.DynamicsDevConfig.AddInPaths.AppendChild($newElement)
+
+    # Save the modified XML back to a file
+    $xml.Save($xmlFilePath)
+    Write-Host "Element added successfully."
+}
+
+Set-Location $currentPath
+#endregion install TrudAX VS Addin
+
+# Based on https://gist.github.com/ScottHutchinson/b22339c3d3688da5c9b477281e258400
+# Based on http://nuts4.net/post/automated-download-and-installation-of-visual-studio-extensions-via-powershell
+
+function Invoke-VSInstallExtension {
+    param(
+        [Parameter(Position=1)]
+        [ValidateSet('2019','2022')]
+        [System.String]$Version,  
+    [String] $PackageName)
+ 
+    $ErrorActionPreference = "Stop"
+ 
+    $baseProtocol = "https:"
+    $baseHostName = "marketplace.visualstudio.com"
+ 
+    $Uri = "$($baseProtocol)//$($baseHostName)/items?itemName=$($PackageName)"
+    $VsixLocation = "$($env:Temp)\$([guid]::NewGuid()).vsix"
+
+    switch ($Version) {
+        '2019' {
+            $VSInstallDir = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\resources\app\ServiceHub\Services\Microsoft.VisualStudio.Setup.Service"
+        }
+        '2022' {
+            $VSInstallDir = "C:\Program Files\Microsoft Visual Studio\2022\Professional\Common7\IDE\"
+        }
+    }
+
+    If ((test-path $VSInstallDir)) {
+
+        Write-Host "Grabbing VSIX extension at $($Uri)"
+        $HTML = Invoke-WebRequest -Uri $Uri -UseBasicParsing -SessionVariable session
+    
+        Write-Host "Attempting to download $($PackageName)..."
+        $anchor = $HTML.Links |
+        Where-Object { $_.class -eq "install-button-container install-btn" } |
+        Select-Object -ExpandProperty href
+
+        if (-Not $anchor) {
+            Write-Error "Could not find download anchor tag on the Visual Studio Extensions page"
+            Exit 1
+        }
+        Write-Host "Anchor is $($anchor)"
+        $href = "$($baseProtocol)//$($baseHostName)$($anchor)"
+        Write-Host "Href is $($href)"
+        Invoke-WebRequest $href -OutFile $VsixLocation -WebSession $session
+    
+        if (-Not (Test-Path $VsixLocation)) {
+            Write-Error "Downloaded VSIX file could not be located"
+            Exit 1
+        }
 
 
+        Write-Host "************    VSInstallDir is:  $($VSInstallDir)"
+        Write-Host "************    VsixLocation is: $($VsixLocation)"
+        Write-Host "************    Installing: $($PackageName)..."
+        Start-Process -Filepath "$($VSInstallDir)\VSIXInstaller" -ArgumentList "/q /a $($VsixLocation)" -Wait
+
+        Write-Host "Cleanup..."
+        Remove-Item $VsixLocation -Force -Confirm:$false
+    
+        Write-Host "Installation of $($PackageName) complete!"
+    }
+}
+
+Get-Process devenv -ErrorAction Ignore | Stop-Process -ErrorAction Ignore
+
+Invoke-VSInstallExtension -Version 2022 -PackageName 'cpmcgrath.Codealignment'
+Invoke-VSInstallExtension -Version 2022 -PackageName 'EWoodruff.VisualStudioSpellCheckerVS2022andLater'
+Invoke-VSInstallExtension -Version 2022 -PackageName 'MadsKristensen.OpeninVisualStudioCode'
+Invoke-VSInstallExtension -Version 2022 -PackageName 'MadsKristensen.TrailingWhitespace64'
+Invoke-VSInstallExtension -Version 2022 -PackageName 'ViktarKarpach.DebugAttachManager2022'
+Invoke-VSInstallExtension -Version 2022 -PackageName 'Zhenkas.LocateInTFS'
+
+Write-Host "Installing TrudUtils"
+
+#$repo = "juliomutley/TRUDUtilsD365" # VS2019
+$repo = "TrudAX/TRUDUtilsD365" # VS 2022
+
+
+$releases = "https://api.github.com/repos/$repo/releases"
+$path = "C:\Temp\Addin"
+
+If (!(test-path $path)) {
+    New-Item -ItemType Directory -Force -Path $path
+}
+else {
+    Get-ChildItem $path -Recurse | Remove-Item -Force -Confirm:$false
+}
+
+Set-Location $path
+
+Write-Host Determining latest release
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$tag = (Invoke-WebRequest -Uri $releases -UseBasicParsing | ConvertFrom-Json)[0].tag_name
+
+$files = @("InstallToVS.exe", "TRUDUtilsD365.dll", "TRUDUtilsD365.pdb")
+
+Write-Host Downloading files
+foreach ($file in $files) {
+    $download = "https://github.com/$repo/releases/download/$tag/$file"
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    Invoke-WebRequest $download -Out $file
+    Unblock-File $file
+}
+
+# Accessing the Documents folder using environment variables
+$documentsFolder = Join-Path $env:USERPROFILE 'Documents'
+
+$xmlFilePath = "$documentsFolder\Visual Studio Dynamics 365\DynamicsDevConfig.xml"
+$valueToCheck = "C:\Temp\Addin"
+
+# Load the XML file
+[xml]$xml = Get-Content -Path $xmlFilePath
+
+# Check if the value exists
+if (-not ($xml.DynamicsDevConfig.AddInPaths.string -contains $valueToCheck)) {
+    # Value doesn't exist, add it
+    $newElement = $xml.CreateElement("d2p1", "string", "http://schemas.microsoft.com/2003/10/Serialization/Arrays")
+    $newElement.InnerText = $valueToCheck
+    $xml.DynamicsDevConfig.AddInPaths.AppendChild($newElement)
+
+    # Save the modified XML back to a file
+    $xml.Save($xmlFilePath)
+    Write-Host "Element added successfully."
+}
+
+Set-Location $currentPath
+
+Write-Host "Installing Default Tools and Internal Dev tools"
+
+
+if((Test-Path 'K:\DeployablePackages')) {
+    $VSInstallDir = "C:\Program Files (x86)\Microsoft Visual Studio\Installer\resources\app\ServiceHub\Services\Microsoft.VisualStudio.Setup.Service"
+
+    Get-ChildItem "K:\DeployablePackages" -Include "*.vsix" -Exclude "*.17.0.vsix" -Recurse | ForEach-Object {
+        Write-Host "installing: $_"
+        Split-Path -Path $VSInstallDir -Leaf -Resolve
+        Start-Process -Filepath "$($VSInstallDir)\VSIXInstaller" -ArgumentList "/q /a $_" -Wait
+    }
+
+    $VSInstallDir = "C:\Program Files\Microsoft Visual Studio\2022\Professional\Common7\IDE\"
+
+    Get-ChildItem "K:\DeployablePackages" -Include "*.17.0.vsix" -Recurse | ForEach-Object {
+        Write-Host "installing: $_"
+        Split-Path -Path $VSInstallDir -Leaf -Resolve
+        Start-Process -Filepath "$($VSInstallDir)\VSIXInstaller" -ArgumentList "/q /a $_" -Wait
+    }
+}
+#endregion install VS Addins
+
+#region run windows update
+Install-PackageProvider NuGet -Force -Confirm:$false
+Install-Module PSWindowsUpdate -Force -Confirm:$false
+Install-WindowsUpdate -MicrosoftUpdate -AcceptAll -AutoReboot -Confirm:$false
+#endregion
+
+#region Update SSMS
 # Set file and folder path for SSMS installer .exe
-$folderpath = "c:\windows\temp"
+$folderpath = "c:\temp\SSMS_KB"
+$PathExists = Test-Path($folderpath)
+if ($PathExists -eq $false) {
+    mkdir $folderpath
+}
 $filepath = "$folderpath\SSMS-Setup-ENU.exe"
 
 #If SSMS not present, download
@@ -72,93 +289,78 @@ write-host "Beginning SSMS install..." -nonewline
 $Parms = " /Install /Quiet /Norestart /Logs log.txt"
 $Prms = $Parms.Split(" ")
 & "$filepath" $Prms | Out-Null
+
+Remove-Item $folderpath -Recurse -Force -Confirm:$false
 Write-Host "SSMS installation complete" -ForegroundColor Green
-
-#run windows update
-Install-Module PSWindowsUpdate
-Install-WindowsUpdate -MicrosoftUpdate -AcceptAll -AutoReboot
-
 #endregion
 
-
-If (Test-Path -Path "$env:ProgramData\Chocolatey") {
-    choco upgrade chocolatey -y -r
-    choco upgrade all --ignore-checksums -y -r
-}
-Else {
-
-    Write-Host "Installing Chocolatey"
-
-    Set-ExecutionPolicy Bypass -Scope Process -Force; 
-    [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor 3072; 
-    Invoke-Expression ((New-Object System.Net.WebClient).DownloadString('https://chocolatey.org/install.ps1'))
-
-    #Determine choco executable location
-    #   This is needed because the path variable is not updated
-    #   This part is copied from https://chocolatey.org/install.ps1
-    $chocoPath = [Environment]::GetEnvironmentVariable("ChocolateyInstall")
-    if ($chocoPath -eq $null -or $chocoPath -eq '') {
-        $chocoPath = "$env:ALLUSERSPROFILE\Chocolatey"
-    }
-    if (!(Test-Path ($chocoPath))) {
-        $chocoPath = "$env:SYSTEMDRIVE\ProgramData\Chocolatey"
-    }
-    $chocoExePath = Join-Path $chocoPath 'bin\choco.exe'
-
-    $LargeTables = @(
-        #"LargeTables"
-    )
-
-    $packages = @(
-        "adobereader"
-        "azure-cli"
-        "azure-data-studio"
-        "azurepowershell"
-        "dotnetcore"
-        "fiddler"
-        "git.install"
-        "googlechrome"
-        "notepadplusplus.install"
-        "p4merge"
-        "7zip"
-        "postman"
-        "sysinternals"
-        "vscode"
-        "visualstudio-codealignment"
-        "vscode-azurerm-tools"
-        "vscode-powershell"
-        "winmerge"
-    )
-
-    # Install each program
-    foreach ($packageToInstall in $packages) {
-
-        Write-Host "Installing $packageToInstall" -ForegroundColor Green
-        & $chocoExePath "install" $packageToInstall "-y" "-r"
-    }
-}
-
-#endregion
-
-
-#region Installing d365fo.tools
-
+#region Installing powershell modules
 # This is requried by Find-Module, by doing it beforehand we remove some warning messages
 Set-PSRepository -Name PSGallery -InstallationPolicy Trusted
 
-# Installing d365fo.tools
-If ((Find-Module -Name d365fo.tools).InstalledDate -eq $null) {
-    Write-Host "Installing d365fo.tools"
-    Write-Host "    Documentation: https://github.com/d365collaborative/d365fo.tools"
-    Install-Module -Name d365fo.tools -SkipPublisherCheck -Scope AllUsers
+# Installing powershell modules
+$Module2Service = $('Az'
+    ,'dbatools'
+    ,'d365fo.tools'
+    , 'SqlServer')
+
+$Module2Service | ForEach-Object {
+    if (Get-Module -ListAvailable -Name $_) {
+        Write-Host "Updating " + $_
+        Update-Module -Name $_ -Force
+    } 
+    else {
+        Write-Host "Installing " + $_
+        Install-Module -Name $_ -SkipPublisherCheck -Scope AllUsers -AllowClobber -Force
+        Import-Module $_
+    }
 }
-else {
-    Write-Host "Updating d365fo.tools"
-    Update-Module -name d365fo.tools -SkipPublisherCheck -Scope AllUsers
+#endregion
+
+Install-D365SupportingSoftware -Name "7zip", "adobereader", "dotnetcore", "fiddler", "git.install", "notepadplusplus.install", "postman", "sysinternals", "vscode", "powertoys"
+
+$env:Path = [System.Environment]::GetEnvironmentVariable("Path","Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path","User") 
+
+#region vscode extensions
+$vsCodeExtensions = @(
+    "adamwalzer.string-converter"
+    ,"DotJoshJohnson.xml"
+    ,"IBM.output-colorizer"
+    ,"mechatroner.rainbow-csv"
+    ,"ms-vscode.PowerShell"
+    ,"piotrgredowski.poor-mans-t-sql-formatter-pg"
+    ,"streetsidesoftware.code-spell-checker"
+    ,"ZainChen.json"
+)
+
+$vsCodeExtensions | ForEach-Object {
+    code --install-extension $_
 }
+#endregion
 
 Write-Host "Setting web browser homepage to the local environment"
 Get-D365Url | Set-D365StartPage
+
+$registryPath = 'HKLM:\Software\Policies\Microsoft\Edge' 
+$regpath = 'HKLM:\Software\Policies\Microsoft\Edge\RestoreOnStartupURLs' 
+$value = 0x00000004 
+$URL = (Get-D365Url).Url
+
+if(!(Test-Path $registryPath)) 
+{ 
+    New-Item -Path $registryPath -Force | Out-Null 
+    New-ItemProperty -Path $registryPath -Name RestoreOnStartup -Value $value -PropertyType DWORD -Force | Out-Null
+} 
+ELSE 
+{
+    New-ItemProperty -Path $registryPath -Name RestoreOnStartup -Value $value -PropertyType DWORD -Force | Out-Null
+} 
+
+Set-Location $registrypath 
+New-Item -Name RestoreOnStartupURLs -Force 
+Set-Itemproperty -Path $regpath -Name 1 -Value $URL
+
+Write-Host "The homepage has been set as: $URL" 
 
 Write-Host "Setting Management Reporter to manual startup to reduce churn and Event Log messages"
 Get-D365Environment -FinancialReporter | Set-Service -StartupType Manual
@@ -166,13 +368,13 @@ Get-D365Environment -FinancialReporter | Set-Service -StartupType Manual
 Write-Host "Setting Windows Defender rules to speed up compilation time"
 Add-D365WindowsDefenderRules -Silent
 
-
-#endregion
+Write-Host "Enabling IIS Preload"
+Enable-D365IISPreload
 
 #region Local User Policy
 
 # Set the password to never expire
-Get-WmiObject Win32_UserAccount -filter "LocalAccount=True" | ? { $_.SID -Like "S-1-5-21-*-500" } | Set-LocalUser -PasswordNeverExpires 1
+Get-WmiObject Win32_UserAccount -filter "LocalAccount=True" | Where-Object { $_.SID -Like "S-1-5-21-*-500" } | Set-LocalUser -PasswordNeverExpires 1
 
 # Disable changing the password
 $registryPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\System"
@@ -261,38 +463,42 @@ Function Execute-Sql {
 
 If (Test-Path "HKLM:\Software\Microsoft\Microsoft SQL Server\Instance Names\SQL") {
 
-    Write-Host "Installing dbatools PowerShell module"
-    Install-Module -Name dbatools -SkipPublisherCheck -Scope AllUsers
+    Enable-D365SqlChangeTracking
 
-    Import-Module dbatools
-    
-    Set-DbaMaxMemory -SqlInstance . -Max 4096
+    #Alocating 70% of the total server memory for sql server
+    $totalServerMemory = Get-WMIObject -Computername . -class win32_ComputerSystem | Select-Object -Expand TotalPhysicalMemory
+    $memoryForSqlServer = ($totalServerMemory * 0.7) / 1024 / 1024
+
+    Set-DbaMaxMemory -SqlInstance . -Max $memoryForSqlServer
 
     Write-Host "Installing Ola Hallengren's SQL Maintenance scripts"
-    Import-Module -Name dbatools
     Install-DbaMaintenanceSolution -SqlInstance . -Database master
 
     Write-Host "Installing FirstAidResponder PowerShell module"
     Install-DbaFirstResponderKit -SqlInstance . -Database master
 
+    Invoke-D365InstallSqlPackage
+    Invoke-D365InstallAzCopy
+
     Write-Host "Install latest CU"
-    $PathExists = Test-Path("C:\temp\SqlKB")
-    if ($PathExists -eq $false) {
-        mkdir "C:\temp\SqlKB"
-    }
-
+    
     $DownloadPath = "C:\temp\SqlKB"
-
+    $PathExists = Test-Path($DownloadPath)
+    if ($PathExists -eq $false) {
+        mkdir $DownloadPath
+    }
+    
+    Set-DbatoolsConfig -FullName 'sql.connection.trustcert' -Value $true -Register
+    
     $BuildTargets = Test-DbaBuild -SqlInstance . -MaxBehind 0CU -Update | Where-Object { !$PSItem.Compliant } | Select-Object -ExpandProperty BuildTarget -Unique
     Get-DbaBuildReference -Build $BuildTargets | ForEach-Object { Save-DbaKBUpdate -Path $DownloadPath -Name $PSItem.KBLevel };
     Update-DbaInstance -ComputerName . -Path $DownloadPath -Confirm:$false
-
-    $BuildTargets = Test-DbaBuild -SqlInstance . -MaxBehind 0CU -Update | Where-Object { !$PSItem.Compliant } | Select-Object -ExpandProperty BuildTarget -Unique
-    Get-DbaBuildReference -Build $BuildTargets | ForEach-Object { Save-DbaKBUpdate -Path $DownloadPath -Name $PSItem.KBLevel };
-    Update-DbaInstance -ComputerName . -Path $DownloadPath -Confirm:$false
+    Remove-Item $DownloadPath -Recurse -Force -Confirm:$false
 
     Write-Host "Adding trace flags"
     Enable-DbaTraceFlag -SqlInstance . -TraceFlag 174, 834, 1204, 1222, 1224, 2505, 7412
+
+    Set-DbaPrivilege -Type LPIM,IFI
 
     Write-Host "Restarting service"
     Restart-DbaService -Type Engine -Force
@@ -302,33 +508,74 @@ If (Test-Path "HKLM:\Software\Microsoft\Microsoft SQL Server\Instance Names\SQL"
 
     Write-Host "Setting database options"
     $sql = "ALTER DATABASE [AxDB] SET AUTO_CLOSE OFF"
-    Execute-Sql -server "." -database "AxDB" -command $sql
+    Invoke-DbaQuery -Query $sql -SqlInstance "." -database "AxDB" -QueryTimeout 0
 
     $sql = "ALTER DATABASE [AxDB] SET AUTO_UPDATE_STATISTICS_ASYNC OFF"
-    Execute-Sql -server "." -database "AxDB" -command $sql
+    Invoke-DbaQuery -Query $sql -SqlInstance "." -database "AxDB" -QueryTimeout 0
+
+    Write-Host "enabling users"
+    $sql = "UPDATE USERINFO SET enable = 1 WHERE id NOT IN ('axrunner', 'Guest')"
+    Invoke-DbaQuery -SqlInstance "." -Database "AxDB" -Query $sql -QueryTimeout 0
+    
+    Write-Host "Setting Server configurations"
+    $sql = "WITH ServerConfigCTE AS ( SELECT top 1 SERVERID, @@servername AS NewServerID FROM SYSSERVERCONFIG ) UPDATE ServerConfigCTE SET SERVERID = 'Batch:' + NewServerID"
+    Invoke-DbaQuery -SqlInstance "." -Database "AxDB" -Query $sql -QueryTimeout 0
+    $sql = "delete SYSSERVERCONFIG where SERVERID <> 'Batch:' + @@servername"
+    Invoke-DbaQuery -SqlInstance "." -Database "AxDB" -Query $sql -QueryTimeout 0
 
     Write-Host "Setting batchservergroup options"
-    $sql = "delete batchservergroup where SERVERID <> 'Batch:'+@@servername
-
+    $sql = "delete batchservergroup where SERVERID <> 'Batch:$server'
+    
     insert into batchservergroup(GROUPID, SERVERID, RECID, RECVERSION, CREATEDDATETIME, CREATEDBY)
-    select GROUP_, 'Batch:'+@@servername, 5900000000 + cast(CRYPT_GEN_RANDOM(4) as bigint), 1, GETUTCDATE(), '-admin-' from batchgroup
+    select GROUP_, 'Batch:@@SERVERNAME, 5900000000 + cast(CRYPT_GEN_RANDOM(4) as bigint), 1, GETUTCDATE(), '-admin-' from batchgroup
         where not EXISTS (select recid from batchservergroup where batchservergroup.GROUPID = batchgroup.GROUP_)"
-    Execute-Sql -server "." -database "AxDB" -command $sql
-
+    Invoke-DbaQuery -SqlInstance "." -Database "AxDB" -Query $sql -QueryTimeout 0
     Write-Host "purging disposable data"
-    $sql = "truncate table batchjobhistory
-    truncate table batchhistory
-    truncate table eventcud
-    truncate table sysdatabaselog
-    delete batchjob where status in (3, 4, 8)
-    delete batch where not exists (select recid from batchjob where batch.BATCHJOBID = BATCHJOB.recid)
 
-    EXEC sp_msforeachtable
-    @command1 ='truncate table ?'
-    ,@whereand = ' And Object_id In (Select Object_id From sys.objects
-    Where name like ''%tmp'')'"
+$DiposableTables = @(
+    "batchjobhistory"
+    ,"BatchConstraintsHistory"
+    ,"batchhistory"
+    ,"DMFDEFINITIONGROUPEXECUTION"
+    ,"DMFDEFINITIONGROUPEXECUTIONHISTORY"
+    ,"DMFEXECUTION"
+    ,"DMFSTAGINGEXECUTIONERRORS"
+    ,"DMFSTAGINGLOG"
+    ,"DMFSTAGINGLOGDETAILS"
+    ,"DMFSTAGINGVALIDATIONLOG"
+    ,"eventcud"
+    ,"EVENTCUDLINES"
+    ,"formRunConfiguration"
+    ,"INVENTSUMLOGTTS"
+    ,"MP.PeggingIdMapping"
+    ,"REQPO"
+    ,"REQTRANS"
+    ,"REQTRANSCOV"
+    ,"RETAILLOG"
+    ,"SALESPARMLINE"
+    ,"SALESPARMSUBLINE"
+    ,"SALESPARMSUBTABLE"
+    ,"SALESPARMTABLE"
+    ,"SALESPARMUPDATE"
+    ,"SUNTAFRELEASEFAILURES"
+    ,"SUNTAFRELEASELOGLINEDETAILS"
+    ,"SUNTAFRELEASELOGTABLE"
+    ,"SUNTAFRELEASELOGTRANS"
+    ,"sysdatabaselog"
+    ,"syslastvalue"
+    ,"sysuserlog"
+)
 
-    Execute-Sql -server "." -database "AxDB" -command $sql
+$DiposableTables | ForEach-Object {
+    Write-Host "purging $_"
+    $sql = "truncate table $_"
+    Invoke-DbaQuery -Query $sql -SqlInstance "." -database "AxDB" -QueryTimeout 0
+}
+    
+    Write-Host "purging disposable batch job data"
+    $sql = "delete batchjob where status in (3, 4, 8)
+    delete batch where not exists (select recid from batchjob where batch.BATCHJOBID = BATCHJOB.recid)"
+    Invoke-DbaQuery -Query $sql -SqlInstance "." -database "AxDB" -QueryTimeout 0
 
     Write-Host "purging staging tables data"
     $sql = "EXEC sp_msforeachtable
@@ -336,12 +583,31 @@ If (Test-Path "HKLM:\Software\Microsoft\Microsoft SQL Server\Instance Names\SQL"
     ,@whereand = ' And Object_id In (Select Object_id From sys.objects
     Where name like ''%staging'')'"
 
-    Execute-Sql -server "." -database "AxDB" -command $sql
+    Invoke-DbaQuery -Query $sql -SqlInstance "." -database "AxDB" -QueryTimeout 0
+
+    Write-Host "purging disposable report data"
+    $sql = "EXEC sp_msforeachtable
+    @command1 ='truncate table ?'
+    ,@whereand = ' And Object_id In (Select Object_id From sys.objects
+    Where name like ''%tmp'')'"
+    Invoke-DbaQuery -Query $sql -SqlInstance "." -database "AxDB" -QueryTimeout 0
+
+    Write-Host "dropping temp tables"
+    $sql = "EXEC sp_msforeachtable 
+    @command1 ='drop table ?'
+    ,@whereand = ' And Object_id In (Select Object_id FROM SYS.OBJECTS AS O WITH (NOLOCK), SYS.SCHEMAS AS S WITH (NOLOCK) WHERE S.NAME = ''DBO'' AND S.SCHEMA_ID = O.SCHEMA_ID AND O.TYPE = ''U'' AND O.NAME LIKE ''T[0-9]%'')' "
+    Invoke-DbaQuery -Query $sql -SqlInstance "." -database "AxDB" -QueryTimeout 0
+
+    Write-Host "dropping DMF temp tables"
+    $sql = "EXEC sp_msforeachtable 
+    @command1 ='drop table ?'
+    ,@whereand = ' And Object_id In (Select Object_id FROM SYS.OBJECTS AS O WITH (NOLOCK), SYS.SCHEMAS AS S WITH (NOLOCK) WHERE S.NAME = ''DBO'' AND S.SCHEMA_ID = O.SCHEMA_ID AND O.TYPE = ''U'' AND O.NAME LIKE ''DMF[_][0-9a-zA-Z]%'')' "
+    Invoke-DbaQuery -Query $sql -SqlInstance "." -database "AxDB" -QueryTimeout 0
 
     Write-Host "purging disposable large tables data"
     $LargeTables | ForEach-Object {
         $sql = "delete $_ where $_.CREATEDDATETIME < dateadd(""MM"", -2, getdate())"
-        Execute-Sql -server "." -database "AxDB" -command $sql
+        Invoke-DbaQuery -Query $sql -SqlInstance "." -database "AxDB" -QueryTimeout 0
     }
 
     $sql = "DELETE [REFERENCES] FROM [REFERENCES]
@@ -349,10 +615,9 @@ If (Test-Path "HKLM:\Software\Microsoft\Microsoft SQL Server\Instance Names\SQL"
     JOIN Modules ON Names.ModuleId = Modules.Id
     WHERE Module LIKE '%Test%' AND Module <> 'TestEssentials'"
 
-    Execute-Sql -server "." -database "DYNAMICSXREFDB" -command $sql
+    Invoke-DbaQuery -Query $sql -SqlInstance "." -database "DYNAMICSXREFDB" -QueryTimeout 0
 
     Write-Host "Reclaiming freed database space"
-    Invoke-DbaDbShrink -SqlInstance . -Database "AxDb" -FileType Data
     Invoke-DbaDbShrink -SqlInstance . -Database "AxDb", "DYNAMICSXREFDB" -FileType Data
 
     Write-Host "Running Ola Hallengren's IndexOptimize tool"
@@ -360,11 +625,13 @@ If (Test-Path "HKLM:\Software\Microsoft\Microsoft SQL Server\Instance Names\SQL"
     $sql = "EXECUTE master.dbo.IndexOptimize
         @Databases = 'ALL_DATABASES',
         @FragmentationLow = NULL,
-        @FragmentationMedium = 'INDEX_REORGANIZE,INDEX_REBUILD_ONLINE,INDEX_REBUILD_OFFLINE',
-        @FragmentationHigh = 'INDEX_REBUILD_ONLINE,INDEX_REBUILD_OFFLINE',
+        @FragmentationMedium = 'INDEX_REBUILD_OFFLINE',
+        @FragmentationHigh = 'INDEX_REBUILD_OFFLINE',
         @FragmentationLevel1 = 5,
         @FragmentationLevel2 = 25,
         @LogToTable = 'N',
+        @MaxDOP = 0,
+        @Online = 'N',
         @UpdateStatistics = 'ALL',
         @OnlyModifiedStatistics = 'Y'"
 
@@ -372,6 +639,9 @@ If (Test-Path "HKLM:\Software\Microsoft\Microsoft SQL Server\Instance Names\SQL"
 
     Write-Host "Reclaiming database log space"
     Invoke-DbaDbShrink -SqlInstance . -Database "AxDb", "DYNAMICSXREFDB" -FileType Log -ShrinkMethod TruncateOnly
+
+    $memoryForSqlServer = ($totalServerMemory * 0.15) / 1024 / 1024
+    Set-DbaMaxMemory -SqlInstance . -Max $memoryForSqlServer
 }
 Else {
     Write-Verbose "SQL not installed.  Skipped Ola Hallengren's index optimization"
